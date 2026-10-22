@@ -53,9 +53,12 @@ GpuOrderExecution decode_order_executed(const RawOrderExecutedMsg& raw) {
 
 } // namespace
 
-ParsedMessage parse_itch_message(const uint8_t* buffer, size_t buffer_len) {
+ParseResult parse_itch_message(const uint8_t* buffer, size_t buffer_len) {
+    if (buffer == nullptr) {
+        return {ParseStatus::Malformed, 0, {}};
+    }
     if (buffer_len < sizeof(RawItchHeader)) {
-        return std::monostate{};
+        return {ParseStatus::Truncated, 0, {}};
     }
 
     RawItchHeader header;
@@ -63,29 +66,40 @@ ParsedMessage parse_itch_message(const uint8_t* buffer, size_t buffer_len) {
     header.length = from_big_endian(header.length);
 
     // `length` counts every byte after itself (message_type + payload).
+    if (header.length < 1) {
+        return {ParseStatus::Malformed, 0, {}};
+    }
+
     const size_t declared_msg_len = sizeof(header.length) + header.length;
     if (buffer_len < declared_msg_len) {
-        return std::monostate{};
+        return {ParseStatus::Truncated, 0, {}};
     }
 
     const uint8_t* payload = buffer + sizeof(RawItchHeader);
-    const size_t payload_len = buffer_len - sizeof(RawItchHeader);
+    const size_t payload_len = header.length - 1; // exclude message type
 
     switch (header.message_type) {
         case 'A': {
-            if (payload_len < sizeof(RawAddOrderMsg)) return std::monostate{};
+            if (payload_len != sizeof(RawAddOrderMsg)) {
+                return {ParseStatus::Malformed, declared_msg_len, {}};
+            }
             RawAddOrderMsg raw;
             std::memcpy(&raw, payload, sizeof(raw));
-            return decode_add_order(raw);
+            if (raw.side != 'B' && raw.side != 'S') {
+                return {ParseStatus::Malformed, declared_msg_len, {}};
+            }
+            return {ParseStatus::Message, declared_msg_len, decode_add_order(raw)};
         }
         case 'E': {
-            if (payload_len < sizeof(RawOrderExecutedMsg)) return std::monostate{};
+            if (payload_len != sizeof(RawOrderExecutedMsg)) {
+                return {ParseStatus::Malformed, declared_msg_len, {}};
+            }
             RawOrderExecutedMsg raw;
             std::memcpy(&raw, payload, sizeof(raw));
-            return decode_order_executed(raw);
+            return {ParseStatus::Message, declared_msg_len, decode_order_executed(raw)};
         }
         default:
-            return std::monostate{};
+            return {ParseStatus::Unsupported, declared_msg_len, {}};
     }
 }
 
@@ -143,26 +157,48 @@ MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
 
 std::vector<ParsedMessage> parse_itch_buffer(const uint8_t* data, size_t size) {
     std::vector<ParsedMessage> messages;
+    visit_itch_buffer(data, size, [&messages](ParsedMessage&& message) {
+        messages.push_back(std::move(message));
+        return true;
+    });
+    return messages;
+}
 
-    size_t offset = 0;
-    while (offset + sizeof(RawItchHeader) <= size) {
-        RawItchHeader header;
-        std::memcpy(&header, data + offset, sizeof(header));
-        const uint16_t length = from_big_endian(header.length);
-
-        // `length` counts bytes after the length field itself (message_type + payload).
-        const size_t message_size = sizeof(header.length) + length;
-        if (offset + message_size > size) {
-            break; // truncated trailing message
-        }
-
-        ParsedMessage msg = parse_itch_message(data + offset, message_size);
-        if (!std::holds_alternative<std::monostate>(msg)) {
-            messages.push_back(std::move(msg));
-        }
-
-        offset += message_size;
+ScanResult visit_itch_buffer(const uint8_t* data, size_t size, void* context,
+                             bool (*visitor)(void*, ParsedMessage&&)) {
+    ScanResult result;
+    if (size != 0 && data == nullptr) {
+        result.status = ScanStatus::Malformed;
+        return result;
+    }
+    if (visitor == nullptr) {
+        result.status = ScanStatus::Malformed;
+        return result;
     }
 
-    return messages;
+    size_t offset = 0;
+    while (offset < size) {
+        ParseResult parsed = parse_itch_message(data + offset, size - offset);
+        if (parsed.status == ParseStatus::Truncated) {
+            result.status = ScanStatus::Truncated;
+            break;
+        }
+        if (parsed.status == ParseStatus::Malformed) {
+            result.status = ScanStatus::Malformed;
+            break;
+        }
+
+        offset += parsed.bytes_consumed;
+        if (parsed.status == ParseStatus::Unsupported) {
+            ++result.unsupported_messages;
+            continue;
+        }
+        ++result.messages_emitted;
+        if (!visitor(context, std::move(parsed.message))) {
+            result.status = ScanStatus::VisitorStopped;
+            break;
+        }
+    }
+    result.bytes_consumed = offset;
+    return result;
 }
