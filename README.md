@@ -45,6 +45,20 @@ returns messages decoded before malformed or truncated input.
 `MappedFile` maps a file read-only and releases the mapping on destruction.
 The mapped bytes must outlive any parsing call that reads them.
 
+## Parser checks
+
+The self-contained parser checks construct ITCH frames in memory and require
+no downloaded feed or third-party test framework. From the repository root:
+
+```sh
+c++ -std=c++23 Parser/parser.cpp Parser/tests/parser_tests.cpp -o /tmp/itch_parser_tests
+/tmp/itch_parser_tests
+```
+
+They cover supported field decoding, unsupported types, truncated and
+malformed frames, declared-length boundaries, invalid side values, streaming
+multiple messages, early visitor stop, and the vector convenience API.
+
 ## Current scope
 
 Only `A` and `E` are decoded. Other ITCH message types are counted as
